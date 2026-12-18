@@ -762,6 +762,34 @@ class CudaReproTests(TestCase):
             ms_eager = benchmarker.benchmark_gpu(lambda: max(x))
             print(f"compile {ms_c=:.03f}, eager {ms_eager=:.03f}")
 
+    def test_amax_backward_affine_unique_winner(self):
+        def fn(x, y):
+            # The second reduction shares a product with the maximum.
+            a = 0.45 * x
+            return (a + 2.6 * y).amax(-1).sum(), a.sum(-1)
+
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        rows = torch.arange(4, device=self.device)
+        # Exercise different tiles and offsets, including a width that
+        # can split the reduction across kernels.
+        cases = [(6000, i) for i in (0, 2052, 4104, 12)] + [(12000, 0)]
+        for width, start in cases:
+            with self.subTest(width=width, start=start):
+                cols = start + rows
+                x = torch.full(
+                    (4, width), -4.0, dtype=torch.float32, device=self.device
+                )
+                y = x.clone()
+                # FMA changes the low bits of the score, but the winner
+                # stays near 0.05 and every other score is near -12.2.
+                x[rows, cols] = 29
+                y[rows, cols] = -5
+                expected = torch.zeros_like(x)
+                expected[rows, cols] = 0.45
+                loss, _ = compiled(x.requires_grad_(), y)
+                (grad,) = torch.autograd.grad(loss, x)
+                self.assertEqual(grad, expected, atol=0, rtol=0)
+
     def test_split_reduction_transposed(self):
         x = torch.randn(4096, 8192, dtype=torch.bfloat16, device=device_type)
         x = x.t().contiguous().t()

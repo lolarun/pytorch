@@ -8886,6 +8886,35 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             return ()
         return None
 
+    def _recomputes_amax_input(self) -> bool:
+        # Look through the shape change in amax backward. A split reduction
+        # and the equality mask can be scheduled in different kernels, but
+        # both retain the shared FX producer in their origins.
+        aten = torch.ops.aten
+        for node in self.features.scheduler_nodes():
+            if node.node is None:
+                continue
+            for origin in node.node.get_origins():
+                if origin.target != aten.add.Tensor:
+                    continue
+                if getattr(origin.meta.get("val"), "dtype", None) != torch.float32:
+                    continue
+                args = origin.all_input_nodes
+                if not any(arg.target == aten.mul.Tensor for arg in args):
+                    continue
+                for user in origin.users:
+                    if user.target != aten.eq.Tensor:
+                        continue
+                    for other in user.all_input_nodes:
+                        if other.target in (aten.view.default, aten.reshape.default):
+                            other = other.args[0]
+                        if (
+                            other.target == aten.amax.default
+                            and other.args[0] is origin
+                        ):
+                            return True
+        return False
+
     def codegen_kernel(self, name=None) -> str:
         """
         Convert the TritonKernel from Inductor SIMD IR to triton code, including inductor triton heuristics, imports,
@@ -9011,6 +9040,16 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 **self.triton_meta_common(),
             },
         )
+
+        if (
+            triton_meta.get("enable_fp_fusion")
+            and torch.version.hip is None
+            and V.graph.get_current_device_or_throw().type == "cuda"
+            and self.features.contains_op("mul")
+            and self._recomputes_amax_input()
+        ):
+            # Different contractions can leave a finite maximum with no winner.
+            triton_meta["enable_fp_fusion"] = False
 
         if self.cooperative_reduction:
             # Cooperative reductions rely on multi-block synchronization that
